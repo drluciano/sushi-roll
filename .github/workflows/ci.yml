@@ -22,16 +22,38 @@ jobs:
       - run: flutter test
 
   windows:
-    name: Windows build and installer
-    runs-on: windows-latest
-    permissions:
-      contents: write # publishing the installer to Releases
+    name: Windows ${{ matrix.arch }} build and installer
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+            suffix: ''
+          # Native ARM64 build (Surface Pro X / Copilot+ PCs). Flutter only
+          # builds ARM64 Windows apps on an ARM64 host, so this uses GitHub's
+          # Windows 11 ARM runner (free for public repos).
+          - arch: arm64
+            runner: windows-11-arm
+            suffix: '-arm64'
     steps:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
+        if: matrix.arch == 'x64'
         with:
           channel: stable
           cache: true
+      # flutter-action has no prebuilt Windows ARM64 SDK, so clone stable from
+      # git; the first `flutter` run then fetches the native ARM64 Dart SDK.
+      - name: Set up Flutter (ARM64)
+        if: matrix.arch == 'arm64'
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch stable https://github.com/flutter/flutter.git "$env:RUNNER_TEMP\flutter"
+          "$env:RUNNER_TEMP\flutter\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "$env:RUNNER_TEMP\flutter\bin\flutter.bat" --disable-analytics
+          & "$env:RUNNER_TEMP\flutter\bin\flutter.bat" --version
       - name: Generate platform folders
         shell: bash
         run: ./tool/bootstrap.sh
@@ -43,13 +65,30 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Version $VERSION, build ${{ github.run_number }}"
       - run: flutter build windows --release --build-number ${{ github.run_number }}
+      - name: Check build architecture
+        shell: pwsh
+        run: |
+          $exe = "build\windows\${{ matrix.arch }}\runner\Release\sushi_roll.exe"
+          if (-not (Test-Path $exe)) { Write-Error "Missing $exe"; exit 1 }
+          $bytes = [System.IO.File]::ReadAllBytes($exe)
+          $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+          $machine = '{0:X4}' -f [BitConverter]::ToUInt16($bytes, $pe + 4)
+          $expected = @{ x64 = '8664'; arm64 = 'AA64' }['${{ matrix.arch }}']
+          Write-Host "sushi_roll.exe machine type 0x$machine"
+          if ($machine -ne $expected) { Write-Error "Expected 0x$expected"; exit 1 }
       # Ship the Visual C++ runtime next to the exe so the app starts on PCs
-      # that have never installed the VC++ redistributable.
+      # that have never installed the VC++ redistributable. System32 holds the
+      # runner's native build of these DLLs (x64 or ARM64).
       - name: Bundle VC++ runtime
         shell: pwsh
         run: |
           foreach ($dll in 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') {
-            Copy-Item "$env:WINDIR\System32\$dll" build\windows\x64\runner\Release\
+            $src = "$env:WINDIR\System32\$dll"
+            if (Test-Path $src) {
+              Copy-Item $src build\windows\${{ matrix.arch }}\runner\Release\
+            } else {
+              Write-Host "::warning::$dll not found on this runner"
+            }
           }
       - name: Install Inno Setup
         shell: pwsh
@@ -62,37 +101,53 @@ jobs:
         run: |
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" `
             "/DAppVersion=${{ steps.version.outputs.version }}" `
-            "/DSourceDir=$env:GITHUB_WORKSPACE\build\windows\x64\runner\Release" `
+            "/DArch=${{ matrix.arch }}" `
+            "/DSourceDir=$env:GITHUB_WORKSPACE\build\windows\${{ matrix.arch }}\runner\Release" `
             "/DOutputDir=$env:GITHUB_WORKSPACE\build\installer" `
             installer\windows\SushiRoll.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
-          name: SushiRoll-Setup
+          name: SushiRoll-Setup${{ matrix.suffix }}
           path: build/installer/*.exe
       - uses: actions/upload-artifact@v4
         with:
-          name: SushiRoll-windows-portable
-          path: build/windows/x64/runner/Release/
+          name: SushiRoll-windows${{ matrix.suffix }}-portable
+          path: build/windows/${{ matrix.arch }}/runner/Release/
+
+  windows-release:
+    name: Publish Windows installers
+    needs: windows
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # publishing the installers to Releases
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: SushiRoll-Setup*
+          path: installers
+          merge-multiple: true
+      - run: ls -l installers
 
       # Every push to main refreshes the "Windows (latest)" pre-release, so the
-      # newest installer is always one tap away on the Releases page.
+      # newest installers are always one tap away on the Releases page.
       - name: Publish latest build
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        shell: bash
+        if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           gh release delete windows-latest --yes --cleanup-tag 2>/dev/null || true
-          gh release create windows-latest build/installer/*.exe \
+          gh release create windows-latest installers/*.exe \
             --target "$GITHUB_SHA" --prerelease \
             --title "Windows (latest build)" \
-            --notes "Installer built from $GITHUB_SHA (build ${{ github.run_number }}). Download SushiRoll-Setup-*.exe and run it. Windows may show a SmartScreen warning because the installer isn't code-signed yet: click More info, then Run anyway."
+            --notes "Installers built from $GITHUB_SHA (build ${{ github.run_number }}). Most PCs: download SushiRoll-Setup-<version>.exe. ARM PCs (Surface Pro X, Snapdragon / Copilot+ laptops): download SushiRoll-Setup-<version>-arm64.exe. Windows may show a SmartScreen warning because the installers aren't code-signed yet: click More info, then Run anyway."
 
-      # Pushing a tag like v0.2.0 makes a proper release with the installer.
+      # Pushing a tag like v0.2.0 makes a proper release with the installers.
       - name: Publish tagged release
         if: startsWith(github.ref, 'refs/tags/v')
-        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" build/installer/*.exe --title "Sushi Roll $GITHUB_REF_NAME" --generate-notes
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" installers/*.exe --title "Sushi Roll $GITHUB_REF_NAME" --generate-notes

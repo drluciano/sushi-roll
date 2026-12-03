@@ -2,12 +2,18 @@
 ; Built by CI (.github/workflows/ci.yml). To build locally after
 ; `flutter build windows --release`:
 ;   iscc /DAppVersion=0.1.0 /DSourceDir=..\..\build\windows\x64\runner\Release installer\windows\SushiRoll.iss
+; For the ARM64 build add /DArch=arm64 and point SourceDir at build\windows\arm64.
 
 #ifndef AppVersion
   #define AppVersion "0.1.0"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\..\build\windows\x64\runner\Release"
+#endif
+; Arch is x64 (default) or arm64. Both share one AppId, so installing the
+; ARM64 build on a PC that had the x64 one simply upgrades it in place.
+#ifndef Arch
+  #define Arch "x64"
 #endif
 #ifndef OutputDir
   #define OutputDir "..\..\build\installer"
@@ -33,12 +39,18 @@ UninstallDisplayName={#AppName}
 UninstallDisplayIcon={app}\{#AppExe}
 SetupIconFile=..\..\windows\runner\resources\app_icon.ico
 OutputDir={#OutputDir}
+#if Arch == "arm64"
+OutputBaseFilename=SushiRoll-Setup-{#AppVersion}-arm64
+ArchitecturesAllowed=arm64
+ArchitecturesInstallIn64BitMode=arm64
+#else
 OutputBaseFilename=SushiRoll-Setup-{#AppVersion}
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+#endif
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 ; Admin so we can add the firewall rule. Users without admin rights can still
 ; pick "Install for me only" (the app then shows Windows' usual firewall prompt
